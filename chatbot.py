@@ -7,13 +7,18 @@ Compares Zero-Shot vs One-Shot prompting across 20 adapted e-commerce queries.
 import requests
 import json
 import os
+import sys
 import time
 from datetime import datetime
 
 # ─────────────────────────────────────────────
 # CONSTANTS
 # ─────────────────────────────────────────────
-OLLAMA_ENDPOINT = "http://localhost:11434/api/generate"
+OLLAMA_BASE    = "http://localhost:11434"
+OLLAMA_ENDPOINT = f"{OLLAMA_BASE}/api/generate"
+OLLAMA_TAGS    = f"{OLLAMA_BASE}/api/tags"
+
+# Preferred model name — the pre-flight check will auto-correct this if needed
 MODEL_NAME = "llama3.2:3b"
 
 PROMPTS_DIR = "prompts"
@@ -93,6 +98,70 @@ QUERIES = [
 # FUNCTIONS
 # ─────────────────────────────────────────────
 
+def preflight_check() -> str:
+    """
+    Verify Ollama is reachable and resolve the correct model name.
+    Returns the model name to use, or exits with a clear error message.
+    """
+    global MODEL_NAME
+
+    print("\n🔍 Pre-flight check...")
+
+    # 1. Is Ollama reachable at all?
+    try:
+        r = requests.get(OLLAMA_BASE, timeout=5)
+        print(f"  ✅ Ollama server is reachable (HTTP {r.status_code})")
+    except requests.exceptions.ConnectionError:
+        print("\n  ❌ Cannot connect to Ollama at http://localhost:11434")
+        print("     Fix: Make sure Ollama is running.")
+        print("       • Windows/macOS : open the Ollama app from your taskbar/menu bar")
+        print("       • Linux         : run  ollama serve  in a separate terminal")
+        sys.exit(1)
+
+    # 2. List available models
+    try:
+        r = requests.get(OLLAMA_TAGS, timeout=10)
+        r.raise_for_status()
+        available = [m["name"] for m in r.json().get("models", [])]
+    except Exception as e:
+        print(f"  ⚠️  Could not list models: {e}")
+        available = []
+
+    if not available:
+        print("\n  ❌ No models are available in Ollama.")
+        print("     Fix: run the following command, then re-run this script:")
+        print("       ollama pull llama3.2:3b")
+        sys.exit(1)
+
+    print(f"  📦 Available models: {', '.join(available)}")
+
+    # 3. Does our preferred model exist exactly?
+    if MODEL_NAME in available:
+        print(f"  ✅ Model '{MODEL_NAME}' found — ready to go!\n")
+        return MODEL_NAME
+
+    # 4. Try common alternative tag spellings
+    CANDIDATES = [
+        "llama3.2:3b", "llama3.2:latest", "llama3.2",
+        "llama3:latest", "llama3",
+        "llama2:latest", "llama2",
+        "mistral:latest", "mistral",
+        "phi3:mini", "phi3",
+    ]
+    for candidate in CANDIDATES:
+        if candidate in available:
+            print(f"  ⚠️  '{MODEL_NAME}' not found. Using '{candidate}' instead.")
+            MODEL_NAME = candidate
+            return MODEL_NAME
+
+    # 5. Fall back to whatever is first in the list
+    fallback = available[0]
+    print(f"  ⚠️  '{MODEL_NAME}' not found. Falling back to first available model: '{fallback}'")
+    print(f"     Tip: to use Llama 3.2 specifically, run:  ollama pull llama3.2:3b")
+    MODEL_NAME = fallback
+    return MODEL_NAME
+
+
 def load_template(path: str) -> str:
     """Load a prompt template from a .txt file."""
     with open(path, "r", encoding="utf-8") as f:
@@ -107,12 +176,12 @@ def build_prompt(template: str, query: str) -> str:
 def query_ollama(prompt: str, retries: int = 2) -> str:
     """
     Send a prompt to the local Ollama API and return the generated response.
-    Retries up to `retries` times on failure.
+    Retries up to `retries` times on transient failures.
     """
     payload = {
         "model": MODEL_NAME,
         "prompt": prompt,
-        "stream": False,  # Return full response at once
+        "stream": False,
     }
 
     for attempt in range(1, retries + 2):
@@ -120,14 +189,20 @@ def query_ollama(prompt: str, retries: int = 2) -> str:
             response = requests.post(
                 OLLAMA_ENDPOINT,
                 json=payload,
-                timeout=120,  # 2-minute timeout for slow hardware
+                timeout=120,
             )
+            if response.status_code == 404:
+                # Model not found — give an actionable message
+                print(f"\n  ❌ 404 — Model '{MODEL_NAME}' not found in Ollama.")
+                print(f"     Run:  ollama pull {MODEL_NAME}")
+                print(f"     Then restart this script.")
+                sys.exit(1)
             response.raise_for_status()
             data = json.loads(response.text)
             return data.get("response", "").strip()
 
         except requests.exceptions.ConnectionError:
-            print(f"  [ERROR] Cannot connect to Ollama. Is it running? (attempt {attempt})")
+            print(f"  [ERROR] Lost connection to Ollama (attempt {attempt}).")
             if attempt <= retries:
                 print("  Retrying in 3 seconds...")
                 time.sleep(3)
@@ -210,6 +285,11 @@ def main():
     print(f"  Model : {MODEL_NAME}")
     print(f"  Queries: {len(QUERIES)}")
     print("=" * 60)
+
+    # Run pre-flight — resolves model name and validates Ollama is up
+    preflight_check()
+
+    print(f"  Using model: {MODEL_NAME}\n")
 
     # Load templates
     try:
